@@ -185,18 +185,40 @@ const Notification = mongoose.model("Notification", notificationSchema);
 // MIDDLEWARES
 // ==========================================
 
-const envoyerEmailBienvenue = async (email, nom, motDePasse) => {
+// Envoi d'e-mails.
+// - BREVO_API_KEY défini  -> API HTTPS Brevo (fonctionne sur Render gratuit, où le SMTP sortant est bloqué)
+// - sinon EMAIL_USER/PASS -> SMTP Gmail, avec délais courts pour ne jamais bloquer la requête
+const envoyerEmail = async ({ to, subject, html }) => {
+  if (process.env.BREVO_API_KEY) {
+    const sender = process.env.EMAIL_FROM || process.env.EMAIL_USER;
+    if (!sender) throw new Error("EMAIL_FROM (expéditeur validé Brevo) non défini");
+    const r = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: { "api-key": process.env.BREVO_API_KEY, "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ sender: { name: "DevPortal B2B", email: sender }, to: [{ email: to }], subject, htmlContent: html }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) throw new Error(`Brevo ${r.status}: ${await r.text()}`);
+    return;
+  }
+  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS || process.env.EMAIL_PASS === "none")
+    throw new Error("Aucun service e-mail configuré");
   const transporter = nodemailer.createTransport({
     service: "gmail",
     auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS },
+    connectionTimeout: 7000,
+    greetingTimeout: 7000,
+    socketTimeout: 10000,
   });
-  await transporter.sendMail({
-    from: process.env.EMAIL_USER,
+  await transporter.sendMail({ from: process.env.EMAIL_USER, to, subject, html });
+};
+
+const envoyerEmailBienvenue = (email, nom, motDePasse) =>
+  envoyerEmail({
     to: email,
     subject: "Bienvenue sur DevPortal B2B",
     html: `<h2>Bonjour ${nom},</h2><p>Votre compte a été créé. Voici votre mot de passe temporaire : <strong>${motDePasse}</strong></p>`,
   });
-};
 
 const creerNotification = async ({ message, type = "info", id_projet = null, id_version = null, id_client = null, id_destinataire = null }) => {
   try {
@@ -1158,11 +1180,6 @@ apiRouter.patch("/validations/:id/transmettre", verifyToken, checkRole(["admin"]
 });
 
 const envoyerEmailCorrectionLue = async (clientEmail, clientNom, projetNom, versionNum, commentaires) => {
-  const transporter = nodemailer.createTransport({
-    service: "gmail",
-    auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS },
-  });
-
   const commentairesHtml = commentaires && commentaires.length > 0
     ? `<div style="margin-top: 20px; padding: 15px; background-color: #f5f5f5; border-left: 4px solid #ff9800;">
          <h3 style="margin-top: 0;">Commentaires de correction :</h3>
@@ -1172,8 +1189,7 @@ const envoyerEmailCorrectionLue = async (clientEmail, clientNom, projetNom, vers
        </div>`
     : '';
 
-  await transporter.sendMail({
-    from: process.env.EMAIL_USER,
+  await envoyerEmail({
     to: clientEmail,
     subject: `Le designer a pris en charge vos corrections - ${projetNom}`,
     html: `
