@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from "react";
 import API from "../api";
 import { Trash2, Eye, Edit3, X, Download, FileText, Calendar, Loader, AlertCircle, CheckCircle, Clock } from "lucide-react";
-import axios from "axios";
 import { exportBeautifulExcel } from "../utils/excelExport";
 import { generateRapportPDF } from "../utils/pdfGenerator";
 

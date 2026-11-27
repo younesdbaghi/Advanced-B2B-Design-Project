@@ -7,8 +7,34 @@ const jwt = require("jsonwebtoken");
 const nodemailer = require("nodemailer");
 
 dotenv.config();
+
+const path = require("path");
+const fs = require("fs");
+const http = require("http");
+const { Server } = require("socket.io");
+
+const IS_PROD = process.env.NODE_ENV === "production";
+
+// Secret JWT : obligatoire en production (plus de secret par défaut devinable)
+if (IS_PROD && !process.env.JWT_SECRET) {
+  console.error("❌ JWT_SECRET est obligatoire en production.");
+  process.exit(1);
+}
+const JWT_SECRET = process.env.JWT_SECRET || "dev_only_secret_change_me";
+if (!process.env.JWT_SECRET) console.warn("⚠️  JWT_SECRET non défini : secret de développement utilisé.");
+
+// Origines autorisées (CORS + Socket.io). CLIENT_URL = liste séparée par des virgules.
+// Si vide : toutes les origines (OK quand le frontend est servi par ce même serveur).
+const ALLOWED_ORIGINS = (process.env.CLIENT_URL || "")
+  .split(",").map((o) => o.trim().replace(/\/$/, "")).filter(Boolean);
+const corsOptions = {
+  origin: ALLOWED_ORIGINS.length ? ALLOWED_ORIGINS : true,
+  credentials: true,
+};
+
 const app = express();
-app.use(cors());
+app.set("trust proxy", 1);
+app.use(cors(corsOptions));
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
@@ -184,7 +210,7 @@ const verifyToken = (req, res, next) => {
   const token = req.headers.authorization?.split(" ")[1];
   if (!token) return res.status(401).json({ message: "Accès refusé. Aucun token fourni." });
   try {
-    req.user = jwt.verify(token, process.env.JWT_SECRET || "fallback_secret_key");
+    req.user = jwt.verify(token, JWT_SECRET);
     next();
   } catch {
     res.status(401).json({ message: "Token invalide ou expiré." });
@@ -202,10 +228,32 @@ const checkRole = (rolesAutorises) => (req, res, next) => {
 // ==========================================
 const apiRouter = express.Router();
 
+// Limiteur anti brute-force (en mémoire) : 10 tentatives / 15 min par IP
+const loginAttempts = new Map();
+const loginLimiter = (req, res, next) => {
+  const now = Date.now();
+  const WINDOW = 15 * 60 * 1000;
+  const MAX = 10;
+  const entry = loginAttempts.get(req.ip);
+  if (!entry || now - entry.start > WINDOW) {
+    loginAttempts.set(req.ip, { start: now, count: 1 });
+    return next();
+  }
+  entry.count += 1;
+  if (entry.count > MAX)
+    return res.status(429).json({ message: "Trop de tentatives. Réessayez dans quelques minutes." });
+  next();
+};
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, e] of loginAttempts) if (now - e.start > 15 * 60 * 1000) loginAttempts.delete(ip);
+}, 10 * 60 * 1000).unref();
+
 // ---- AUTH ----
-apiRouter.post("/auth/login", async (req, res) => {
+apiRouter.post("/auth/login", loginLimiter, async (req, res) => {
   try {
     const { email, mot_de_passe } = req.body;
+    if (!email || !mot_de_passe) return res.status(400).json({ message: "Email et mot de passe requis." });
     const user = await Utilisateur.findOne({ email });
     if (!user) return res.status(404).json({ message: "Utilisateur non trouvé." });
     const isMatch = await bcrypt.compare(mot_de_passe, user.mot_de_passe);
@@ -214,7 +262,7 @@ apiRouter.post("/auth/login", async (req, res) => {
     await user.save();
     const token = jwt.sign(
       { id: user._id, rôle: user.rôle },
-      process.env.JWT_SECRET || "fallback_secret_key",
+      JWT_SECRET,
       { expiresIn: "24h" }
     );
     res.status(200).json({
@@ -363,7 +411,8 @@ apiRouter.post("/projets/demande", verifyToken, checkRole(['client']), async (re
 
 apiRouter.post("/projets", verifyToken, checkRole(['admin']), async (req, res) => {
   try {
-    const projet = new Projet({ ...req.body, id_admin_createur: req.user.id });
+    const { nom, description, date_début, date_fin, id_client, statut } = req.body;
+    const projet = new Projet({ nom, description, date_début, date_fin, id_client, statut, id_admin_createur: req.user.id });
     await projet.save();
     res.status(201).json(projet);
   } catch (error) {
@@ -401,28 +450,50 @@ apiRouter.get("/projets/:id", verifyToken, async (req, res) => {
       .populate("id_client", "nom email")
       .populate("id_admin_createur", "nom email");
     if (!projet) return res.status(404).json({ message: "Projet introuvable." });
+    if (req.user.rôle === "client" && String(projet.id_client?._id) !== String(req.user.id))
+      return res.status(403).json({ message: "Accès interdit." });
     res.status(200).json(projet);
   } catch (error) {
     res.status(500).json({ message: "Erreur récupération projet", error: error.message });
   }
 });
 
-apiRouter.put("/projets/:id", verifyToken, async (req, res) => {
+// Un client ne peut modifier/annuler que SA propre demande encore "En attente".
+// L'admin peut tout modifier.
+const peutGererProjet = async (req, res) => {
+  const projet = await Projet.findById(req.params.id);
+  if (!projet) { res.status(404).json({ message: "Projet introuvable." }); return null; }
+  if (req.user.rôle === "admin") return projet;
+  if (req.user.rôle === "client" && String(projet.id_client) === String(req.user.id)) {
+    if (projet.statut !== "En attente") {
+      res.status(403).json({ message: "Seule une demande en attente peut être modifiée ou annulée." });
+      return null;
+    }
+    return projet;
+  }
+  res.status(403).json({ message: "Accès interdit." });
+  return null;
+};
+
+apiRouter.put("/projets/:id", verifyToken, checkRole(["admin", "client"]), async (req, res) => {
   try {
-    const projet = await Projet.findByIdAndUpdate(
-      req.params.id, { ...req.body }, { returnDocument: "after" }
-    ).populate("id_client", "nom email");
-    if (!projet) return res.status(404).json({ message: "Projet introuvable." });
+    if (!(await peutGererProjet(req, res))) return;
+    const champs = ["nom", "description", "date_début", "date_fin"];
+    if (req.user.rôle === "admin") champs.push("statut", "id_client");
+    const maj = {};
+    for (const c of champs) if (req.body[c] !== undefined) maj[c] = req.body[c];
+    const projet = await Projet.findByIdAndUpdate(req.params.id, maj, { returnDocument: "after", runValidators: true })
+      .populate("id_client", "nom email");
     res.status(200).json({ message: "Projet modifié.", projet });
   } catch (error) {
     res.status(500).json({ message: "Erreur modification", error: error.message });
   }
 });
 
-apiRouter.delete("/projets/:id", verifyToken, async (req, res) => {
+apiRouter.delete("/projets/:id", verifyToken, checkRole(["admin", "client"]), async (req, res) => {
   try {
-    const projet = await Projet.findByIdAndDelete(req.params.id);
-    if (!projet) return res.status(404).json({ message: "Projet introuvable." });
+    if (!(await peutGererProjet(req, res))) return;
+    await Projet.findByIdAndDelete(req.params.id);
     res.status(200).json({ message: "Projet supprimé." });
   } catch (error) {
     res.status(500).json({ message: "Erreur suppression", error: error.message });
@@ -1124,6 +1195,19 @@ const envoyerEmailCorrectionLue = async (clientEmail, clientNom, projetNom, vers
   });
 };
 
+// Marquage simple « lu » (utilisé par l'éditeur) — sans e-mail
+const marquerCorrectionLue = async (req, res) => {
+  try {
+    const validation = await Validation.findByIdAndUpdate(req.params.id, { lu_designer: true }, { returnDocument: "after" });
+    if (!validation) return res.status(404).json({ message: "Validation introuvable." });
+    res.json({ message: "Correction marquée comme lue.", validation });
+  } catch (err) {
+    res.status(500).json({ message: "Erreur.", error: err.message });
+  }
+};
+apiRouter.patch("/validations/corrections/:id/read", verifyToken, checkRole(["designer"]), marquerCorrectionLue);
+apiRouter.put("/validations/corrections/:id/read", verifyToken, checkRole(["designer"]), marquerCorrectionLue);
+
 apiRouter.patch("/validations/:id/lu-designer", verifyToken, checkRole(["designer"]), async (req, res) => {
   try {
     const validation = await Validation.findById(req.params.id)
@@ -1321,6 +1405,8 @@ apiRouter.patch("/notifications/designer/:id/read", verifyToken, checkRole(["des
   } catch (err) { res.status(500).json({ message: "Erreur", error: err.message }); }
 });
 
+apiRouter.get("/health", (req, res) => res.json({ status: "ok", db: mongoose.connection.readyState === 1 }));
+
 app.use("/Api_B2B", apiRouter);
 
 // ==========================================
@@ -1338,7 +1424,7 @@ const messageSchema = new mongoose.Schema({
   id_conversation: { type: mongoose.Schema.Types.ObjectId, ref: "Conversation", required: true },
   id_expediteur: { type: mongoose.Schema.Types.ObjectId, ref: "Utilisateur", required: true },
   texte: { type: String },
-  type: { type: String, enum: ["text", "image", "file"], default: "text" },
+  type: { type: String, enum: ["text", "image", "video", "file"], default: "text" },
   fileUrl: { type: String },
   fileName: { type: String },
   lu: { type: Boolean, default: false },
@@ -1352,88 +1438,116 @@ const Message = mongoose.model("Message", messageSchema);
 // ==========================================
 // CONFIGURATION SOCKET.IO (Temps Réel)
 // ==========================================
-const http = require("http");
-const { Server } = require("socket.io");
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: "*" } });
+const io = new Server(server, { cors: corsOptions });
 
-const usersOnline = new Map(); // userId -> socketId
+// Authentification des sockets via le même JWT que l'API
+io.use((socket, next) => {
+  try {
+    const token = socket.handshake.auth?.token;
+    if (!token) return next(new Error("Authentification requise"));
+    socket.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch {
+    next(new Error("Token invalide"));
+  }
+});
 
-// 3. LOGIQUE SOCKET.IO AMÉLIORÉE
-// Serveur Node.js
+const usersOnline = new Map(); // userId -> nombre de sockets ouverts
+const broadcastOnline = () => io.emit("user_status", Array.from(usersOnline.keys()));
+
 io.on("connection", (socket) => {
-  
-  socket.on("setup", (userId) => {
-    socket.join(userId);
-    console.log("User joined his own room:", userId);
+  const uid = String(socket.user.id);
+  socket.join(uid);
+  usersOnline.set(uid, (usersOnline.get(uid) || 0) + 1);
+  broadcastOnline();
+
+  socket.on("setup", () => {
+    socket.join(uid); // l'identité vient du token, pas du client
+    socket.emit("user_status", Array.from(usersOnline.keys()));
   });
 
   socket.on("join_chat", (room) => {
-    socket.join(room);
-    console.log("User joined conversation room:", room);
+    if (typeof room === "string") socket.join(room);
   });
 
-  socket.on("new_message", (newMessageReceived) => {
-    // On récupère la conversation
-    const chat = newMessageReceived.id_conversation;
-    if (!chat.participants) return console.log("Chat participants not defined");
-
-    // On envoie le message à tous les participants de la conversation
+  socket.on("new_message", (msg) => {
+    const chat = msg?.id_conversation;
+    if (!chat?.participants) return;
     chat.participants.forEach((user) => {
-      const pId = user._id || user; // Gère si c'est un objet ou un ID
-      
-      // On n'envoie pas à l'expéditeur (optionnel, selon votre logique front)
-      // if (pId === newMessageReceived.id_expediteur._id) return;
-
-      // Envoyer à la room personnelle de chaque participant
-      socket.in(pId.toString()).emit("message_received", newMessageReceived);
+      const pId = String(user._id || user);
+      if (pId === uid) return; // l'expéditeur a déjà son message
+      socket.to(pId).emit("message_received", msg);
     });
   });
 
-  // Pour le statut "En train d'écrire"
-  socket.on("typing", (room) => socket.in(room).emit("typing"));
-  socket.on("stop_typing", (room) => socket.in(room).emit("stop_typing"));
+  socket.on("update_message", (msg) => {
+    const chat = msg?.id_conversation;
+    const parts = chat?.participants || [];
+    parts.forEach((user) => {
+      const pId = String(user._id || user);
+      if (pId !== uid) socket.to(pId).emit("message_updated", msg);
+    });
+  });
+
+  socket.on("typing", (room) => socket.to(room).emit("typing"));
+  socket.on("stop_typing", (room) => socket.to(room).emit("stop_typing"));
+
+  socket.on("disconnect", () => {
+    const n = (usersOnline.get(uid) || 1) - 1;
+    if (n <= 0) usersOnline.delete(uid); else usersOnline.set(uid, n);
+    broadcastOnline();
+  });
 });
-
-
-
-
 
 // ==========================================
 // ROUTES API CHAT
 // ==========================================
 const chatRouter = express.Router();
 
-// 4. NOUVELLES ROUTES API
+// Vérifie que l'utilisateur fait partie de la conversation
+const estParticipant = async (convId, userId) => {
+  if (!mongoose.isValidObjectId(convId)) return false;
+  return !!(await Conversation.exists({ _id: convId, participants: userId }));
+};
+
+// Modifier un message (auteur uniquement)
 chatRouter.put("/messages/:msgId", verifyToken, async (req, res) => {
   try {
-    const msg = await Message.findByIdAndUpdate(
-      req.params.msgId, 
-      { texte: req.body.texte, modifie: true }, 
+    const msg = await Message.findOneAndUpdate(
+      { _id: req.params.msgId, id_expediteur: req.user.id, supprime: { $ne: true } },
+      { texte: req.body.texte, modifie: true },
       { new: true }
     ).populate("id_expediteur", "nom rôle").populate("id_conversation");
+    if (!msg) return res.status(404).json({ message: "Message introuvable ou non autorisé." });
     res.json(msg);
-  } catch (err) { res.status(500).json(err); }
+  } catch (err) { res.status(500).json({ message: err.message }); }
 });
 
+// Supprimer un message (auteur uniquement)
 chatRouter.delete("/messages/:msgId", verifyToken, async (req, res) => {
   try {
-    const msg = await Message.findByIdAndUpdate(
-      req.params.msgId, 
-      { texte: "Message supprimé", supprime: true, type: "text", fileUrl: null }, 
+    const msg = await Message.findOneAndUpdate(
+      { _id: req.params.msgId, id_expediteur: req.user.id },
+      { texte: "Message supprimé", supprime: true, type: "text", fileUrl: null },
       { new: true }
     ).populate("id_expediteur", "nom rôle").populate("id_conversation");
+    if (!msg) return res.status(404).json({ message: "Message introuvable ou non autorisé." });
     res.json(msg);
-  } catch (err) { res.status(500).json(err); }
+  } catch (err) { res.status(500).json({ message: err.message }); }
 });
 
-// 3. API : Route pour marquer comme lu
+// Marquer comme lu
 chatRouter.patch("/read/:convId", verifyToken, async (req, res) => {
-  await Message.updateMany(
-    { id_conversation: req.params.convId, id_expediteur: { $ne: req.user.id } },
-    { $set: { lu: true } }
-  );
-  res.json({ success: true });
+  try {
+    if (!(await estParticipant(req.params.convId, req.user.id)))
+      return res.status(403).json({ message: "Accès interdit." });
+    await Message.updateMany(
+      { id_conversation: req.params.convId, id_expediteur: { $ne: req.user.id } },
+      { $set: { lu: true } }
+    );
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ message: err.message }); }
 });
 
 // API : Récupérer les contacts autorisés selon le rôle
@@ -1515,6 +1629,8 @@ chatRouter.post("/privee", verifyToken, async (req, res) => {
 // Récupérer les messages d'une conversation
 chatRouter.get("/messages/:convId", verifyToken, async (req, res) => {
   try {
+    if (!(await estParticipant(req.params.convId, req.user.id)))
+      return res.status(403).json({ message: "Accès interdit." });
     const messages = await Message.find({ id_conversation: req.params.convId })
       .populate("id_expediteur", "nom rôle")
       .sort({ createdAt: 1 });
@@ -1527,6 +1643,8 @@ chatRouter.post("/messages", verifyToken, async (req, res) => {
   try {
     // On récupère toutes les infos du body, pas juste le texte
     const { id_conversation, texte, type, fileUrl, fileName } = req.body;
+    if (!(await estParticipant(id_conversation, req.user.id)))
+      return res.status(403).json({ message: "Accès interdit." });
     
     let msg = await Message.create({ 
       id_conversation, 
@@ -1553,13 +1671,21 @@ app.use("/Api_B2B/chat", chatRouter);
 const initAdmin = async () => {
   try {
     const adminExists = await Utilisateur.findOne({ rôle: "admin" });
-    if (!adminExists) {
-      const hash = await bcrypt.hash("admin", await bcrypt.genSalt(10));
-      await Utilisateur.create({ nom: "admin", email: "admin", mot_de_passe: hash, rôle: "admin" });
-      console.log("✅ Compte admin par défaut créé (email: admin / mdp: admin)");
-    } else {
-      console.log("⚡ Compte admin déjà existant.");
+    if (adminExists) return console.log("⚡ Compte admin déjà existant.");
+
+    const email = process.env.ADMIN_EMAIL || "admin";
+    let motDePasse = process.env.ADMIN_PASSWORD;
+    if (!motDePasse) {
+      if (IS_PROD) {
+        motDePasse = require("crypto").randomBytes(9).toString("base64url");
+        console.log(`🔑 ADMIN_PASSWORD non défini : mot de passe généré (à changer) → ${motDePasse}`);
+      } else {
+        motDePasse = "admin";
+      }
     }
+    const hash = await bcrypt.hash(motDePasse, await bcrypt.genSalt(10));
+    await Utilisateur.create({ nom: "admin", email, mot_de_passe: hash, rôle: "admin" });
+    console.log(`✅ Compte admin créé (email: ${email})`);
   } catch (error) {
     console.error("❌ Erreur init admin :", error.message);
   }
@@ -1577,6 +1703,28 @@ const connectDB = async () => {
 };
 connectDB();
 
-app.get("/", (req, res) => res.send("API Project Management est en ligne..."));
+// ==========================================
+// FRONTEND (build Vite) servi par le même serveur
+// ==========================================
+const distPath = path.join(__dirname, "..", "frontend", "dist");
+if (fs.existsSync(path.join(distPath, "index.html"))) {
+  app.use(express.static(distPath, { maxAge: "1h", index: false }));
+  app.get(/^\/(?!Api_B2B|socket\.io).*/, (req, res) => res.sendFile(path.join(distPath, "index.html")));
+} else {
+  app.get("/", (req, res) => res.send("API Project Management est en ligne..."));
+}
+
+// 404 JSON pour les routes API inconnues
+app.use("/Api_B2B", (req, res) => res.status(404).json({ message: "Route introuvable." }));
+
+// Gestion d'erreurs globale
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  console.error("Erreur non gérée :", err.message);
+  res.status(err.status || 500).json({ message: err.type === "entity.too.large" ? "Fichier trop volumineux." : "Erreur serveur." });
+});
+
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log(`🚀 Serveur sur le port ${PORT}`));
+server.listen(PORT, () => console.log(`🚀 Serveur sur le port ${PORT}`));
+
+process.on("unhandledRejection", (e) => console.error("unhandledRejection :", e));

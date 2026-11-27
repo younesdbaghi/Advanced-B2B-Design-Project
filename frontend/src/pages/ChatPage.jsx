@@ -61,6 +61,7 @@ const ChatPage = () => {
       socket.off("message_updated");
       socket.off("typing");
       socket.off("stop_typing");
+      socket.disconnect();
     };
   }, [user.id]);
 

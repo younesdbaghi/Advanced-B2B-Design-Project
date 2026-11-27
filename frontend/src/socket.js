@@ -1,8 +1,12 @@
 // socket.js
 import { io } from "socket.io-client";
 
-const ENDPOINT = "http://localhost:5000"; // L'URL de votre serveur
+// URL du serveur Socket.io : même origine par défaut (VITE_SOCKET_URL pour un backend séparé)
+const ENDPOINT = import.meta.env.VITE_SOCKET_URL || undefined;
+
 export const socket = io(ENDPOINT, {
   autoConnect: false, // On connectera manuellement
-  reconnection: true
+  reconnection: true,
+  // Le token est relu à chaque (re)connexion
+  auth: (cb) => cb({ token: localStorage.getItem("token") }),
 });
