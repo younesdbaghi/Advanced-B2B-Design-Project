@@ -26,8 +26,8 @@ const Login = () => {
     event.preventDefault();
     setError("");
 
-    if (email !== "admin" && !email.toLowerCase().endsWith("@gmail.com")) {
-      setError("L'adresse email doit obligatoirement etre un compte @gmail.com");
+    if (email !== "admin" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setError("Veuillez saisir une adresse email valide.");
       return;
     }
 
@@ -145,7 +145,7 @@ const Login = () => {
                 <input
                   id="login-email"
                   type="text"
-                  placeholder="admin ou compte@gmail.com"
+                  placeholder="admin ou votre adresse email"
                   value={email}
                   onChange={(event) => setEmail(event.target.value)}
                   required
